@@ -2155,6 +2155,17 @@ def _run_solver_loop(
             if acceleration is not None and offset == _NESTEROV_RESTART_INTERVAL - 1 and not checked_externally:
                 acceleration.check_restart(rheology_solver.eval_residual())
 
+    if tolerance == 0.0:
+        with _ScopedDisableGC():
+            iterate(max_iterations, checked_externally=False)
+        if verbose and max_iterations > 0 and not rheology_solver.device.is_capturing:
+            scale = l2_tolerance_scale.numpy() if isinstance(l2_tolerance_scale, wp.array) else l2_tolerance_scale
+            norms = _nonlinear_solver_result_norms(rheology_solver.eval_residual().numpy(), scale)
+            logger.info(
+                "%s terminated after %s iterations with residuals %s, %s", rheology_solver.name, max_iterations, *norms
+            )
+        return None
+
     solve_graph = None
     convergence = None
     if tolerance > 0.0 and environment_status is not None:
@@ -2380,8 +2391,7 @@ def solve_rheology(
             iterations.
 
     Returns:
-        A captured execution graph handle when ``use_graph`` is True and the
-        device supports it; otherwise ``None``.
+        The graph handle if the adaptive nonlinear loop created its own graph, otherwise ``None``.
     """
 
     verbose = verbose if verbose is not None else wp.config.log_level <= wp.LOG_DEBUG
@@ -2407,7 +2417,10 @@ def solve_rheology(
     if rheology.compliance_mat.nnz == 0:
         compliance_variants = (False,)
     elif isinstance(rheology.has_compliance, wp.array):
-        if use_graph and device.is_capturing:
+        if tolerance == 0.0 and device.is_capturing:
+            # The general kernel handles both values without branching in the fixed schedule.
+            compliance_variants = (True,)
+        elif use_graph and device.is_capturing:
             compliance_flag = rheology.has_compliance
             compliance_variants = (False, True)
         else:

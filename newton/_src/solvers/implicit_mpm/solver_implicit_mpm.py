@@ -1004,7 +1004,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         max_iterations: int = 250
         """Maximum number of iterations for the rheology solver."""
         tolerance: float = 1.0e-4
-        """Tolerance for the rheology solver."""
+        """Convergence tolerance. Zero runs exactly ``max_iterations`` nonlinear iterations."""
         carry_residual_strain: Literal["none", "unconverged", "sampled"] = "none"
         """Residual strain carried into the elastic strain, beyond the strain consistent with the solved stress.
 
@@ -1400,8 +1400,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             value = authored("newton:mpm:tolerance")
             if value is not None:
                 config.tolerance = finite_float("newton:mpm:tolerance", value, minimum=0.0)
-                if config.tolerance == 0.0:
-                    raise ValueError(f"{path}: newton:mpm:tolerance must be positive.")
 
             value = authored("newton:mpm:rheologySolvers")
             if value is not None:

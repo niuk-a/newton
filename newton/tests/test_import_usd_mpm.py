@@ -387,7 +387,7 @@ class TestImportUsdMPM(unittest.TestCase):
         UsdPhysics.SetStageKilogramsPerUnit(stage, 0.001)
         values = {
             "newton:maxSolverIterations": 64,
-            "newton:mpm:tolerance": 2.0e-5,
+            "newton:mpm:tolerance": 0.0,
             "newton:mpm:rheologySolvers": Vt.TokenArray(["conjugate-gradient", "gauss-seidel"]),
             "newton:mpm:voxelSize": 5.0,
             "newton:mpm:gridType": "fixed",
@@ -412,6 +412,7 @@ class TestImportUsdMPM(unittest.TestCase):
         config = SolverImplicitMPM.Config.create_from_usd(scene)
 
         self.assertEqual(config.max_iterations, 64)
+        self.assertEqual(config.tolerance, 0.0)
         self.assertEqual(config.solver, ("cg", "gauss-seidel"))
         self.assertAlmostEqual(config.voxel_size, 0.05)
         self.assertAlmostEqual(config.air_drag, 0.003)

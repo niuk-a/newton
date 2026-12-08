@@ -1331,6 +1331,10 @@ def test_multiworld_fixed_outer_graph_matches_eager(test, device, convergence=Fa
         for solver in (eager_solver, captured_solver):
             solver.max_iterations = 100
             solver.tolerance = 1.0e-4
+    else:
+        eager_solver._use_cuda_graph = False
+        # Exercise a fixed budget between convergence checks on both paths.
+        eager_solver.max_iterations = captured_solver.max_iterations = 7
     np.testing.assert_array_equal(captured_world_starts, world_starts)
     initial_q = eager_state_0.particle_q.numpy().copy()
     initial_qd_grad = eager_state_0.mpm.particle_qd_grad.numpy().copy()
