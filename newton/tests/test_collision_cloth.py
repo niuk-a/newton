@@ -1533,10 +1533,10 @@ def test_edge_topology_reciprocity(test, device):
             }
             test.assertTrue(pairs)
             test.assertEqual(pairs, {(b, a) for a, b in pairs})
-            forces = wp.zeros(model.particle_count, dtype=wp.vec3, device=device)
-            hessians = wp.zeros(model.particle_count, dtype=wp.mat33, device=device)
             # Only edge detection ran, so vertex-triangle counts remain zero.
-            # Exercise the actual source-side-only accumulation for every color.
+            slot_count = data.edge_colliding_edges.size
+            forces = wp.zeros(slot_count, dtype=wp.vec3, device=device)
+            hessians = wp.zeros(slot_count, dtype=wp.mat33, device=device)
             for color in range(len(model.particle_color_groups)):
                 wp.launch(
                     accumulate_self_contact_force_and_hessian,
@@ -1747,6 +1747,71 @@ def test_pipeline_soft_self_contact(test, device):
     test.assertEqual(unconfigured.soft_contact_gap, 0.05)
 
 
+def test_self_contact_gather(test, device):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for origin in ((0.0, 0.0, 0.0), (0.025, 0.025, 0.012)):
+        builder.add_cloth_grid(
+            pos=wp.vec3(*origin),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.05,
+            tri_ke=1000.0,
+            tri_ka=1000.0,
+        )
+    builder.color()
+    model = builder.finalize(device=device)
+    model.soft_contact_ke = 100.0
+    positions = model.particle_q.numpy()
+    separated = positions.copy()
+    separated[9:, 2] = 0.025
+
+    def run(mode):
+        solver = SolverVBD(
+            model,
+            iterations=2,
+            particle_enable_self_contact=True,
+            particle_self_contact_margin=0.02,
+            particle_self_contact_gap=0.01,
+            deterministic=mode,
+        )
+        state_in, state_out = model.state(), model.state()
+        graph = None
+        if mode != wp.DeterministicMode.NOT_GUARANTEED:
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(state_in, state_out, None, None, 1.0 / 600.0)
+            graph = capture.graph
+
+        results = []
+        for q in (positions, separated, positions):
+            state_in.particle_q.assign(q)
+            if graph is None:
+                solver.step(state_in, state_out, None, None, 1.0 / 600.0)
+            else:
+                wp.capture_launch(graph)
+            info = solver.trimesh_collision_info
+            test.assertGreater(info.edge_colliding_edges_count.numpy().sum(), 0)
+            test.assertGreater(info.vertex_colliding_triangles_count.numpy().sum(), 0)
+            results.append((solver.particle_forces.numpy().copy(), solver.particle_hessians.numpy().copy()))
+        return results
+
+    reference = run(wp.DeterministicMode.NOT_GUARANTEED)
+    test.assertGreater(np.linalg.norm(reference[0][0]), 0.0)
+    for mode in (wp.DeterministicMode.RUN_TO_RUN, wp.DeterministicMode.GPU_TO_GPU):
+        with test.subTest(mode=mode):
+            result = run(mode)
+            for (force, hessian), (expected_force, expected_hessian) in zip(result, reference, strict=True):
+                np.testing.assert_allclose(force, expected_force, rtol=1.0e-5, atol=1.0e-5)
+                np.testing.assert_allclose(hessian, expected_hessian, rtol=1.0e-5, atol=1.0e-5)
+            np.testing.assert_array_equal(result[1][0], 0.0)
+            np.testing.assert_array_equal(result[1][1], 0.0)
+            test.assertEqual(result[0][0].tobytes(), result[2][0].tobytes())
+            test.assertEqual(result[0][1].tobytes(), result[2][1].tobytes())
+
+
 @requires("pxr.Usd")
 def test_soft_self_contact_buffer_validation(test, device):
     """Reject invalid self-contact mesh sizes and incompatible result buffers."""
@@ -1929,6 +1994,7 @@ add_function_test(
     test_pipeline_soft_self_contact,
     devices=devices,
 )
+add_function_test(TestCollision, "test_self_contact_gather", test_self_contact_gather, devices=devices)
 add_function_test(
     TestCollision,
     "test_soft_self_contact_buffer_validation",

@@ -39,6 +39,7 @@ from ...sim.collide import _count_soft_particle_rigid_contact_pairs
 from ...sim.joint_mimic import has_supported_joint_mimics
 from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
+from ..contact_gather import _find_body_ranges
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from ..tendon_state import TendonStateMixin
@@ -62,9 +63,11 @@ from .particle_vbd_kernels import (
     apply_planar_truncation_parallel_by_collision,
     apply_truncation_ts,
     build_particle_body_contact_adjacency_active,
+    build_self_contact_keys,
     # Solver kernels (particle VBD)
     forward_step,
     gather_particle_body_contact_force_and_hessian,
+    gather_self_contact_force_and_hessian,
     make_solve_elasticity_tile,
     reset_particle_state,
     scatter_particle_body_contact_force_and_hessian,
@@ -992,13 +995,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     particle_vertex_contact_buffer_size + NUM_THREADS_PER_COLLISION_PRIMITIVE - 1
                 ) // NUM_THREADS_PER_COLLISION_PRIMITIVE
                 truncation_records = 4 * (edge_iterations + vertex_iterations)
-                force_records = 2 * edge_iterations + 4 * vertex_iterations
-                if model.shape_count > 0:
-                    force_records += 1
                 particle_deterministic_max_records = max(
                     particle_deterministic_max_records,
                     truncation_records,
-                    force_records,
                 )
                 coupling_deterministic_max_records = 2 * edge_iterations + 3 * vertex_iterations
         if model.particle_count > 0:
@@ -1264,6 +1263,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.model.particle_count * NUM_THREADS_PER_COLLISION_PRIMITIVE,
                 self.model.edge_count * NUM_THREADS_PER_COLLISION_PRIMITIVE,
             )
+            slot_count = collision_info.edge_colliding_edges.size + 2 * collision_info.vertex_colliding_triangles.size
+            self._self_contact_forces = wp.empty(slot_count, dtype=wp.vec3, device=self.device)
+            self._self_contact_hessians = wp.empty(slot_count, dtype=wp.mat33, device=self.device)
+            self._self_contact_keys = wp.empty(2 * slot_count, dtype=wp.int32, device=self.device)
+            self._self_contact_slots = wp.empty_like(self._self_contact_keys)
+            self._self_contact_starts = wp.zeros(model.particle_count, dtype=wp.int32, device=self.device)
+            self._self_contact_ends = wp.zeros_like(self._self_contact_starts)
         else:
             self.particle_self_contact_evaluation_kernel_launch_size = None
 
@@ -2865,6 +2871,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else:
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
             self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
+            if self.particle_enable_self_contact and (iter_num == 0 or soft_due):
+                self._sort_self_contact_slots()
             self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
@@ -4363,9 +4371,24 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.soft_contact_damping_bidirectional,
                         self._self_contact_edge_edge_parallel_epsilon,
                     ],
-                    outputs=[self.particle_forces, self.particle_hessians],
+                    outputs=[self._self_contact_forces, self._self_contact_hessians],
                     device=self.device,
                     max_blocks=self.model.device.sm_count,
+                )
+                color_particles = model.particle_color_groups[color]
+                wp.launch(
+                    kernel=gather_self_contact_force_and_hessian,
+                    dim=color_particles.size,
+                    inputs=[
+                        color_particles,
+                        self._self_contact_starts,
+                        self._self_contact_ends,
+                        self._self_contact_slots,
+                        self._self_contact_forces,
+                        self._self_contact_hessians,
+                    ],
+                    outputs=[self.particle_forces, self.particle_hessians],
+                    device=self.device,
                 )
             if self.use_particle_tile_solve:
                 particle_count_in_color = self.model.particle_color_groups[color].size
@@ -5395,6 +5418,38 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 min_query_radius=self.particle_rest_shape_contact_exclusion_radius,
                 min_distance_filtering_ref_pos=self.particle_q_rest,
             )
+
+    def _sort_self_contact_slots(self) -> None:
+        slot_count = self._self_contact_forces.size
+        if slot_count == 0:
+            return
+        self._self_contact_starts.zero_()
+        self._self_contact_ends.zero_()
+        wp.launch(
+            build_self_contact_keys,
+            dim=self.particle_self_contact_evaluation_kernel_launch_size,
+            inputs=[
+                self.trimesh_collision_info,
+                self.model.tri_indices,
+                self.model.edge_indices,
+                self.model.particle_count,
+            ],
+            outputs=[self._self_contact_keys, self._self_contact_slots],
+            device=self.device,
+        )
+        wp.utils.radix_sort_pairs(
+            self._self_contact_keys,
+            self._self_contact_slots,
+            slot_count,
+            end_bit=self.model.particle_count.bit_length(),
+        )
+        wp.launch(
+            _find_body_ranges,
+            dim=slot_count,
+            inputs=[slot_count, self._self_contact_keys, self.model.particle_count],
+            outputs=[self._self_contact_starts, self._self_contact_ends],
+            device=self.device,
+        )
 
     def rebuild_bvh(self, state: State):
         """This function will rebuild the BVHs used for detecting self-contacts using the input `state`.

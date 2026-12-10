@@ -118,10 +118,10 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        forces are summed per body in contact order instead.
    * - :class:`~solvers.SolverVBD`
      - Yes
-     - Warp deterministic mode; body-particle contacts are gathered per
-       particle instead of with atomics. With particle self-contact, record
-       buffers grow with the contact buffer sizes and need a lot of memory
-       (see `Performance`_).
+     - Body-particle forces and Hessians use a per-particle gather in deterministic
+       mode. Particle self-contact forces and Hessians use this approach in every
+       mode. Deterministic self-contact displacement truncation uses Warp's recorded
+       atomics (see `Performance`_).
    * - :class:`~solvers.SolverSteel`
      - Yes
      - Reserves constraint rows in a fixed per-world order instead of with
@@ -193,8 +193,9 @@ and on whether the step runs eagerly or from a captured CUDA graph:
 Some combinations currently hit record-buffer limits:
 
 - :class:`~solvers.SolverVBD` with particle self-contact bounds the per-thread
-  records of every kernel in its particle module by the self-contact buffer
-  sizes, so large cloth meshes can run out of memory.
+  records for displacement truncation by the self-contact buffer sizes.
+  Force and Hessian accumulation reuses contact-side slots and a stable
+  per-particle index across passes.
 - :class:`~solvers.SolverSemiImplicit`'s triangle-particle contact kernel
   launches one thread per triangle-particle pair, so for large meshes its
   worst-case record buffer exceeds Warp's 32-bit array limit during graph
